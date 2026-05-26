@@ -1,0 +1,176 @@
+// This Pine Script™ strategy is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+//@version=5
+strategy("EMA Momentum Pullback (50/180)", overlay=true, margin_long=100, margin_short=100,
+     default_qty_type=strategy.percent_of_equity, default_qty_value=10,
+     commission_type=strategy.commission.percent, commission_value=0.05)
+
+// ─── Inputs ───────────────────────────────────────────────────────────────────
+grpCore = "EMA & trend"
+lenFast = input.int(50, "EMA rychlá", minval=1, group=grpCore)
+lenSlow = input.int(180, "EMA pomalá", minval=1, group=grpCore)
+
+grpStretch = "Přetažení od EMA50 (threshold)"
+stretchMode = input.string("ATR násobek", "Typ thresholdu", options=["ATR násobek", "Procento od EMA50"], group=grpStretch)
+stretchAtrMult = input.float(2.25, "Min. vzdálenost close−EMA50 v násobcích ATR", minval=0.1, step=0.05, group=grpStretch,
+     tooltip="Čím výší hodnota, tím méně signálů – filtruje slabší swingy.")
+stretchPct = input.float(1.8, "Min. vzdálenost v % od EMA50 (režim Procento)", minval=0.05, step=0.05, group=grpStretch)
+
+grpMom = "Momentum noha"
+momImpulseAtr = input.float(1.5, "Min. impuls (high−low) za momBars v ATR", minval=0.1, step=0.05, group=grpMom,
+     tooltip="Krátký úsek musí mít dostatečně silný pohyb – ne jen mírné vybočení.")
+momBars = input.int(8, "MomBars – okno pro měření impulsu", minval=2, group=grpMom)
+
+grpConfirm = "Potvrzující svíčka"
+minBodyAtr = input.float(0.35, "Min. tělo svíčky (|close−open|) v ATR", minval=0.05, step=0.05, group=grpConfirm)
+minBodyPctRange = input.float(45.0, "Min. tělo jako % rozsahu svíčky (high−low)", minval=5, maxval=100, group=grpConfirm,
+     tooltip="Tělo musí být výrazné vůči knotům – ne „doji“ s správným směrem close.")
+
+grpRange = "Filtr range (neobchodovat chop)"
+useRangeFilter = input.bool(true, "Použít filtr range", group=grpRange)
+dmiLen = input.int(14, "DMI / ADX délka", minval=1, group=grpRange)
+adxSmooth = input.int(14, "ADX smoothing", minval=1, group=grpRange)
+adxMin = input.float(18.0, "Min. ADX (pod = range)", minval=1, step=0.5, group=grpRange)
+emaSepAtrMin = input.float(0.35, "Min. |EMA50−EMA180| / ATR", minval=0.05, step=0.05, group=grpRange,
+     tooltip="Když jsou EMA příliš u sebe, trh často řeže sideways.")
+
+grpRisk = "Stop / buffer"
+slBufferAtr = input.float(0.15, "Buffer nad high / pod low nohy (ATR)", minval=0, step=0.05, group=grpRisk)
+
+grpTime = "Čekání na pullback"
+maxStretchBars = input.int(25, "Max. svíček od přetažení do vstupu", minval=3, group=grpTime,
+     tooltip="Po této době se armování zruší – nestará momentum noha.")
+
+grpDir = "Směry"
+tradeLong = input.bool(true, "Long (mean reversion v downtrendu)", group=grpDir)
+tradeShort = input.bool(true, "Short (mean reversion v uptrendu)", group=grpDir)
+
+// ─── Series ───────────────────────────────────────────────────────────────────
+atr = ta.atr(14)
+ema50 = ta.ema(close, lenFast)
+ema180 = ta.ema(close, lenSlow)
+
+uptrend = ema50 > ema180
+downtrend = ema50 < ema180
+
+distAbove = close - ema50
+distBelow = ema50 - close
+
+stretchAbove = stretchMode == "ATR násobek" ? distAbove >= stretchAtrMult * atr : distAbove / ema50 * 100 >= stretchPct
+stretchBelow = stretchMode == "ATR násobek" ? distBelow >= stretchAtrMult * atr : distBelow / ema50 * 100 >= stretchPct
+
+impulseRange = ta.highest(high, momBars) - ta.lowest(low, momBars)
+momOkShort = impulseRange >= momImpulseAtr * atr
+momOkLong = impulseRange >= momImpulseAtr * atr
+
+// ADX z DMI (ta.adx v Pine neexistuje)
+[plusDI, minusDI, adx] = ta.dmi(dmiLen, adxSmooth)
+emaSepRatio = atr > 0 ? math.abs(ema50 - ema180) / atr : 0
+notRanging = not useRangeFilter or (adx >= adxMin and emaSepRatio >= emaSepAtrMin)
+
+rng = high - low
+body = math.abs(close - open)
+bodyPct = rng > 0 ? body / rng * 100 : 0
+bearishBar = close < open
+bullishBar = close > open
+decentBody = body >= minBodyAtr * atr and bodyPct >= minBodyPctRange
+
+flat = strategy.position_size == 0
+
+// ─── Arming: přetažení → sledování extrému nohy (jen bez pozice) ─────────────
+var float shortLegHigh = na
+var int shortArmBar = na
+var float longLegLow = na
+var int longArmBar = na
+
+var float fixedShortSL = na
+var float fixedLongSL = na
+
+int barsSinceShortArm = not na(shortArmBar) ? bar_index - shortArmBar : na
+int barsSinceLongArm = not na(longArmBar) ? bar_index - longArmBar : na
+
+canArmShort = flat and tradeShort and uptrend and notRanging and momOkShort and stretchAbove
+canArmLong = flat and tradeLong and downtrend and notRanging and momOkLong and stretchBelow
+
+if canArmShort
+    shortLegHigh := na(shortLegHigh) ? high : math.max(shortLegHigh, high)
+    shortArmBar := na(shortArmBar) ? bar_index : shortArmBar
+else if flat
+    if close < ema50 or not uptrend or not notRanging
+        shortLegHigh := na
+        shortArmBar := na
+
+if flat and not na(shortArmBar) and not na(barsSinceShortArm) and barsSinceShortArm > maxStretchBars
+    shortLegHigh := na
+    shortArmBar := na
+
+if canArmLong
+    longLegLow := na(longLegLow) ? low : math.min(longLegLow, low)
+    longArmBar := na(longArmBar) ? bar_index : longArmBar
+else if flat
+    if close > ema50 or not downtrend or not notRanging
+        longLegLow := na
+        longArmBar := na
+
+if flat and not na(longArmBar) and not na(barsSinceLongArm) and barsSinceLongArm > maxStretchBars
+    longLegLow := na
+    longArmBar := na
+
+armedShort = flat and not na(shortLegHigh) and uptrend and notRanging
+armedLong = flat and not na(longLegLow) and downtrend and notRanging
+
+shortConfirm = armedShort and bearishBar and decentBody
+longConfirm = armedLong and bullishBar and decentBody
+
+slShort = shortLegHigh + slBufferAtr * atr
+slLong = longLegLow - slBufferAtr * atr
+
+// Fixní SL v době vstupu (ne driftovat s novým ATR)
+if shortConfirm
+    fixedShortSL := slShort
+if longConfirm
+    fixedLongSL := slLong
+
+if flat and not shortConfirm
+    fixedShortSL := na
+if flat and not longConfirm
+    fixedLongSL := na
+
+// Výstup na průchod přes EMA50 (cíl mean reversion)
+exitShortCross = strategy.position_size < 0 and ta.crossunder(close, ema50)
+exitLongCross = strategy.position_size > 0 and ta.crossover(close, ema50)
+
+// ─── Orders ───────────────────────────────────────────────────────────────────
+if shortConfirm
+    strategy.entry("Short", strategy.short, comment="PB↓")
+    shortLegHigh := na
+    shortArmBar := na
+
+if longConfirm
+    strategy.entry("Long", strategy.long, comment="PB↑")
+    longLegLow := na
+    longArmBar := na
+
+if strategy.position_size < 0 and not na(fixedShortSL)
+    strategy.exit("XS", "Short", stop=fixedShortSL)
+
+if strategy.position_size > 0 and not na(fixedLongSL)
+    strategy.exit("XL", "Long", stop=fixedLongSL)
+
+if exitShortCross
+    strategy.close("Short", comment="EMA50")
+
+if exitLongCross
+    strategy.close("Long", comment="EMA50")
+
+// ─── Vizualizace ──────────────────────────────────────────────────────────────
+plot(ema50, "EMA 50", color=color.new(color.teal, 0))
+plot(ema180, "EMA 180", color=color.new(color.orange, 0))
+bgcolor(notRanging ? na : color.new(color.gray, 92))
+plotshape(shortConfirm, title="Short sig", style=shape.triangledown,
+     location=location.abovebar, size=size.tiny, color=color.maroon)
+plotshape(longConfirm, title="Long sig", style=shape.triangleup,
+     location=location.belowbar, size=size.tiny, color=color.green)
+
+// +DI / −DI jen kvůli rozbalení tuple (volitelně lze zapnout vlastní logiku směru)
+plot(plusDI, "+DI", color=color.new(color.lime, 70), display=display.data_window)
+plot(minusDI, "−DI", color=color.new(color.orange, 70), display=display.data_window)
